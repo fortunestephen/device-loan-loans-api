@@ -1,0 +1,10 @@
+.git*
+.github/
+test/
+infra/
+scripts/*.ts
+src/
+*.md
+tsconfig.json
+vitest.config.ts
+local.settings.json
