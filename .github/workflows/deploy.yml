@@ -1,0 +1,96 @@
+# Deploys one environment: infrastructure (Bicep), demo data, code, then a smoke test.
+# The "production" GitHub environment has a required reviewer, so that run waits for approval.
+name: Deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        required: true
+        type: string
+      env-short:
+        required: true
+        type: string
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency: deploy-${{ inputs.environment }}
+    env:
+      RESOURCE_GROUP: rg-deviceloan-${{ inputs.env-short }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: loans-api
+          path: package
+
+      # No stored password: GitHub gets a short-lived token and Azure trusts it
+      # through the federated credential on the deploy managed identity.
+      - name: Sign in to Azure (OIDC)
+        uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy infrastructure (Bicep)
+        id: infra
+        run: |
+          principal=$(az identity show -n id-deviceloan-github -g rg-deviceloan-test --query principalId -o tsv)
+          az deployment group create \
+            --resource-group "$RESOURCE_GROUP" \
+            --name "loans-${{ github.run_number }}" \
+            --template-file infra/main.bicep \
+            --parameters env=${{ inputs.env-short }} \
+                         auth0Domain="${{ vars.AUTH0_DOMAIN }}" \
+                         auth0Audience="${{ vars.AUTH0_AUDIENCE }}" \
+                         deployPrincipalId="$principal" \
+                         enableEvents=${{ vars.ENABLE_EVENTS || 'false' }} \
+                         smtpUser="${{ secrets.SMTP_USER }}" \
+                         smtpPassword="${{ secrets.SMTP_PASSWORD }}" \
+                         alertEmail="${{ vars.ALERT_EMAIL }}" \
+            --query properties.outputs -o json > outputs.json
+          echo "func=$(jq -r .loansFunctionName.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "api=$(jq -r .loansApiUrl.value outputs.json)" >> "$GITHUB_OUTPUT"
+          echo "cosmos=$(jq -r .cosmosEndpoint.value outputs.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Seed demo data
+        working-directory: package
+        env:
+          COSMOS_ENDPOINT: ${{ steps.infra.outputs.cosmos }}
+        run: |
+          # A new Cosmos DB role assignment can take a few minutes to apply.
+          for attempt in 1 2 3 4 5; do
+            node dist/scripts/seed.js && exit 0
+            echo "Seed attempt $attempt failed, retrying in 30s"; sleep 30
+          done
+          exit 1
+
+      - name: Deploy code
+        uses: Azure/functions-action@v1
+        with:
+          app-name: ${{ steps.infra.outputs.func }}
+          package: package
+
+      - name: Smoke test
+        env:
+          API: ${{ steps.infra.outputs.api }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            curl -fsS "$API/health" && break
+            echo "Waiting for the app to start..."; sleep 20
+          done
+          echo; echo "Readiness:"; curl -fsS "$API/ready"
+          echo; echo "Catalogue:"; curl -fsS "$API/models" | jq 'length' | grep -qv '^0$'
+          echo "Catalogue has data"
+          code=$(curl -s -o /dev/null -w "%{http_code}" "$API/models/availability")
+          echo "Availability without a token returned $code"
+          test "$code" = "401"
+          echo "API URL: $API" >> "$GITHUB_STEP_SUMMARY"

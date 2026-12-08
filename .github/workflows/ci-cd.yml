@@ -1,0 +1,70 @@
+# Every push and pull request: build and test.
+# Push to main: deploy to test automatically, then to production after approval.
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm run typecheck
+      - name: Unit tests (including the concurrency test)
+        run: npm test
+      - run: npm run build
+
+      - name: Bicep lint
+        run: az bicep build --file infra/main.bicep --stdout > /dev/null
+
+      - name: Package for Azure Functions
+        run: |
+          mkdir package
+          cp -r dist host.json package.json package-lock.json package/
+          cd package && npm ci --omit=dev
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: loans-api
+          path: package
+          include-hidden-files: true
+
+  deploy-test:
+    name: Deploy to test
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: test
+      env-short: test
+    secrets: inherit
+    permissions:
+      id-token: write
+      contents: read
+
+  deploy-prod:
+    name: Deploy to production
+    needs: deploy-test
+    uses: ./.github/workflows/deploy.yml
+    with:
+      environment: production
+      env-short: prod
+    secrets: inherit
+    permissions:
+      id-token: write
+      contents: read
