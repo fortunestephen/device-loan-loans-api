@@ -5,8 +5,11 @@
 @allowed(['test', 'prod'])
 param env string
 
-@description('Azure for Students only allows a few regions; Switzerland North has everything we need.')
-param location string = resourceGroup().location
+// Set explicitly: the Azure for Students policy only allows denmarkeast, austriaeast,
+// italynorth, switzerlandnorth and polandcentral, and a resource group's own region
+// can be different from the regions its resources are allowed in.
+@allowed(['switzerlandnorth', 'italynorth', 'polandcentral', 'austriaeast', 'denmarkeast'])
+param location string = 'switzerlandnorth'
 
 param auth0Domain string
 param auth0Audience string = 'https://deviceloan-api'
