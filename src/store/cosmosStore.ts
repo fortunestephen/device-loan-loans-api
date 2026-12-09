@@ -38,7 +38,7 @@ export class CosmosStore implements LoanStore {
 
   async listModels() {
     const { resources } = await this.models.items
-      .query<DeviceModel & CosmosDoc>("SELECT * FROM c ORDER BY c.brand, c.model")
+      .query<DeviceModel & CosmosDoc>("SELECT * FROM c")
       .fetchAll();
     return resources.map(clean);
   }

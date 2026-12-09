@@ -29,6 +29,13 @@ async function expectError(promise: Promise<unknown>, status: number) {
   await promise.catch((e: AppError) => expect(e.status).toBe(status));
 }
 
+describe("catalogue", () => {
+  it("lists models sorted by brand, then model", async () => {
+    const names = (await service.listModels()).map((m) => `${m.brand} ${m.model}`);
+    expect(names).toEqual(["Apple iPad", "GoPro HERO12"]);
+  });
+});
+
 describe("reserve", () => {
   it("reserves a device and sets the return date 2 days later", async () => {
     const loan = await service.reserve(alice, "ipad", "c1");

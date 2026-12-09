@@ -13,8 +13,13 @@ export class LoanService {
     private now: () => Date = () => new Date(),
   ) {}
 
-  listModels() {
-    return this.store.listModels();
+  /**
+   * Sorted here rather than in the query: Cosmos DB needs a composite index
+   * to ORDER BY two fields, and the catalogue is small.
+   */
+  async listModels() {
+    const models = await this.store.listModels();
+    return models.sort((a, b) => a.brand.localeCompare(b.brand) || a.model.localeCompare(b.model));
   }
 
   async availability(): Promise<Availability[]> {
