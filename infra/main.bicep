@@ -9,7 +9,7 @@ param env string
 // italynorth, switzerlandnorth and polandcentral, and a resource group's own region
 // can be different from the regions its resources are allowed in.
 @allowed(['switzerlandnorth', 'italynorth', 'polandcentral', 'austriaeast', 'denmarkeast'])
-param location string = 'switzerlandnorth'
+param location string = 'italynorth' // Switzerland North and Austria East had no Cosmos DB capacity in Dec 2026
 
 param auth0Domain string
 param auth0Audience string = 'https://deviceloan-api'
@@ -29,7 +29,7 @@ param smtpPassword string = ''
 @description('Email address that receives alerts.')
 param alertEmail string = ''
 
-var suffix = take(uniqueString(resourceGroup().id), 5)
+var suffix = take(uniqueString(resourceGroup().id, location), 5)
 var tags = { app: 'deviceloan', env: env }
 
 // ---------------------------------------------------------------- Monitoring
