@@ -68,6 +68,7 @@ resource funcStorage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     minimumTlsVersion: 'TLS1_2'
     supportsHttpsTrafficOnly: true
     allowBlobPublicAccess: false
+    allowSharedKeyAccess: false // apps use managed identity, so keys are turned off
   }
 }
 
@@ -200,41 +201,82 @@ resource receiveRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 }
 
 // ---------------------------------------------------------------- Function Apps
+// Flex Consumption plan (Linux, serverless). Azure for Students has no quota for the
+// older Consumption (Y1) plan, but does for Flex Consumption. Each Flex plan holds one app.
+// No storage keys: each app reads its code package and host storage with its managed identity.
 
-resource plan 'Microsoft.Web/serverfarms@2023-12-01' = {
-  name: 'asp-deviceloan-${env}'
-  location: location
-  tags: tags
-  sku: { name: 'Y1', tier: 'Dynamic' } // Consumption: scales out automatically, pay per execution
-  properties: {}
+var storageBlobDataOwner = 'b7e6dc6d-f1e8-4753-8033-0f276bb0955b'
+var storageQueueDataContributor = '974c5e8b-45b9-4653-ba55-5f855dd0fb88'
+var storageTableDataContributor = '0a9a7e1f-b9d0-4cc4-a60d-0319b160aaa3'
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: funcStorage
+  name: 'default'
 }
 
-var storageConnection = 'DefaultEndpointsProtocol=https;AccountName=${funcStorage.name};EndpointSuffix=${environment().suffixes.storage};AccountKey=${funcStorage.listKeys().keys[0].value}'
+resource loansPackages 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'app-package-loans'
+}
 
-var commonSettings = [
-  { name: 'AzureWebJobsStorage', value: storageConnection }
-  { name: 'WEBSITE_CONTENTAZUREFILECONNECTIONSTRING', value: storageConnection }
-  { name: 'FUNCTIONS_EXTENSION_VERSION', value: '~4' }
-  { name: 'FUNCTIONS_WORKER_RUNTIME', value: 'node' }
-  { name: 'WEBSITE_NODE_DEFAULT_VERSION', value: '~22' }
-  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
-]
+resource notifyPackages 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'app-package-notify'
+}
 
-resource loansApp 'Microsoft.Web/sites@2023-12-01' = {
-  name: 'func-deviceloan-loans-${env}-${suffix}'
+resource loansPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: 'asp-deviceloan-loans-${env}'
   location: location
   tags: tags
   kind: 'functionapp'
+  sku: { name: 'FC1', tier: 'FlexConsumption' }
+  properties: { reserved: true }
+}
+
+resource notifyPlan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: 'asp-deviceloan-notify-${env}'
+  location: location
+  tags: tags
+  kind: 'functionapp'
+  sku: { name: 'FC1', tier: 'FlexConsumption' }
+  properties: { reserved: true }
+}
+
+var hostSettings = [
+  { name: 'AzureWebJobsStorage__accountName', value: funcStorage.name }
+  { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: appInsights.properties.ConnectionString }
+]
+
+// 512 MB instances use 0.25 cores each, so 20 instances stay well inside the
+// 15-core Flex quota that student subscriptions get per region.
+var scale = { maximumInstanceCount: 20, instanceMemoryMB: 512 }
+var runtime = { name: 'node', version: '22' }
+
+resource loansApp 'Microsoft.Web/sites@2024-04-01' = {
+  name: 'func-deviceloan-loans-${env}-${suffix}'
+  location: location
+  tags: tags
+  kind: 'functionapp,linux'
   identity: { type: 'SystemAssigned' }
   properties: {
-    serverFarmId: plan.id
+    serverFarmId: loansPlan.id
     httpsOnly: true
+    functionAppConfig: {
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${funcStorage.properties.primaryEndpoints.blob}${loansPackages.name}'
+          authentication: { type: 'SystemAssignedIdentity' }
+        }
+      }
+      scaleAndConcurrency: scale
+      runtime: runtime
+    }
     siteConfig: {
       minTlsVersion: '1.2'
       ftpsState: 'Disabled'
       cors: { allowedOrigins: [webOrigin, 'http://localhost:5173'] }
-      appSettings: concat(commonSettings, [
-        { name: 'WEBSITE_CONTENTSHARE', value: 'loans-${env}' }
+      appSettings: concat(hostSettings, [
         { name: 'COSMOS_ENDPOINT', value: cosmos.properties.documentEndpoint }
         { name: 'COSMOS_DATABASE', value: 'loans' }
         { name: 'SERVICEBUS_NAMESPACE', value: enableEvents ? serviceBus.name : '' }
@@ -247,20 +289,30 @@ resource loansApp 'Microsoft.Web/sites@2023-12-01' = {
   }
 }
 
-resource notifyApp 'Microsoft.Web/sites@2023-12-01' = {
+resource notifyApp 'Microsoft.Web/sites@2024-04-01' = {
   name: 'func-deviceloan-notify-${env}-${suffix}'
   location: location
   tags: tags
-  kind: 'functionapp'
+  kind: 'functionapp,linux'
   identity: { type: 'SystemAssigned' }
   properties: {
-    serverFarmId: plan.id
+    serverFarmId: notifyPlan.id
     httpsOnly: true
+    functionAppConfig: {
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${funcStorage.properties.primaryEndpoints.blob}${notifyPackages.name}'
+          authentication: { type: 'SystemAssignedIdentity' }
+        }
+      }
+      scaleAndConcurrency: scale
+      runtime: runtime
+    }
     siteConfig: {
       minTlsVersion: '1.2'
       ftpsState: 'Disabled'
-      appSettings: concat(commonSettings, [
-        { name: 'WEBSITE_CONTENTSHARE', value: 'notify-${env}' }
+      appSettings: concat(hostSettings, [
         // Identity-based connection: the trigger signs in with the app's managed identity
         { name: 'ServiceBusConnection__fullyQualifiedNamespace', value: '${serviceBus.name}.servicebus.windows.net' }
         { name: 'SERVICEBUS_QUEUE', value: queue.name }
@@ -273,6 +325,33 @@ resource notifyApp 'Microsoft.Web/sites@2023-12-01' = {
     }
   }
 }
+
+// Give both apps data access to their platform storage account.
+var storageRoles = [storageBlobDataOwner, storageQueueDataContributor, storageTableDataContributor]
+
+resource loansStorageRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
+  for role in storageRoles: {
+    scope: funcStorage
+    name: guid(funcStorage.id, loansApp.id, role)
+    properties: {
+      roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', role)
+      principalId: loansApp.identity.principalId
+      principalType: 'ServicePrincipal'
+    }
+  }
+]
+
+resource notifyStorageRoles 'Microsoft.Authorization/roleAssignments@2022-04-01' = [
+  for role in storageRoles: {
+    scope: funcStorage
+    name: guid(funcStorage.id, notifyApp.id, role)
+    properties: {
+      roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', role)
+      principalId: notifyApp.identity.principalId
+      principalType: 'ServicePrincipal'
+    }
+  }
+]
 
 // ---------------------------------------------------------------- Alert
 

@@ -78,6 +78,7 @@ jobs:
         with:
           app-name: ${{ steps.infra.outputs.func }}
           package: package
+          sku: flexconsumption
 
       - name: Smoke test
         env:
